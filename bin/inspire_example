@@ -1,0 +1,121 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Copyright 2025-2026 Fulfillment WMS
+# Licensed under the Apache License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0
+#
+# A console tour of the INSPIRE public REST API. Set INSPIRE_API_KEY to an API key, then run one of:
+#
+#   ruby bin/inspire_example                      the tour: warehouses, newest orders, one order in full
+#   ruby bin/inspire_example warehouses
+#   ruby bin/inspire_example accounts
+#   ruby bin/inspire_example orders [STATUS]      e.g. orders WAITING_PICK
+#   ruby bin/inspire_example order ORDER_ID
+#   ruby bin/inspire_example inventory [ITEMCODE]
+#   ruby bin/inspire_example tasks
+
+require_relative "../lib/inspire_client"
+
+# GET /v1/api/pub/lists/facilities/query: the key's user's warehouses.
+def warehouses(inspire)
+  rows = inspire.get("v1/api/pub/lists/facilities/query")
+  puts "Warehouses (#{rows.length})"
+  rows.each { |w| puts format("  %-8s %-30s %s", w["code"], w["name"], w["id"]) }
+end
+
+# GET /v1/api/pub/lists/accounts/query: the key's user's client accounts.
+def accounts(inspire)
+  rows = inspire.get("v1/api/pub/lists/accounts/query")
+  puts "Client accounts (#{rows.length})"
+  rows.each { |a| puts format("  %-12s %-30s %s", a["code"], a["name"], a["id"]) }
+end
+
+# POST /v1/api/pub/order/orders/query: shipping orders, newest first (a status narrows them).
+def orders(inspire, status = nil, limit = 10)
+  query = { "limit" => limit }
+  query["statuses"] = [status.upcase] if status
+  rows = inspire.post("v1/api/pub/order/orders/query", query)
+  puts "Shipping orders#{status ? " #{status.upcase}" : ''}, newest first (#{rows.length})"
+  rows.each do |o|
+    puts format("  %-16s %-14s %-24s %-18s %s pcs", o["trans_number"], o["order_number"], o["status_name"], o["account"], o["pieces"] || 0)
+    puts "                   on hold / issue: #{o['waiting_for']}" if o["waiting_for"]
+  end
+  rows
+end
+
+# GET /v1/api/pub/order/orders/{id}: one order as INSPIRE has it now, lines and packages.
+def order(inspire, order_id)
+  o = inspire.get("v1/api/pub/order/orders/#{URI.encode_www_form_component(order_id)}")
+  puts "Order #{o['trans_number']} (#{o['order_number']})"
+  puts "  status:    #{o['status']}"
+  puts "  warehouse: #{o['warehouse']}"
+  puts "  carrier:   #{o['carrier']} #{o['ship_method']}"
+  puts "  shipped:   #{o['completed_on']}" if o["completed_on"]
+  puts "  lines:"
+  (o["lines"] || []).each { |l| puts format("    %-24s ordered %-6s shipped %s", l["itemcode"], l["ordered"], l["done"] || 0) }
+  (o["packages"] || []).each { |p| puts "  package #{p['parcelid']} tracking #{p['tracking_code']}" }
+end
+
+# POST /v1/api/pub/inv/query: stock summed per item, account and warehouse (an item code narrows it).
+def inventory(inspire, itemcode = nil)
+  rows = inspire.post("v1/api/pub/inv/query", itemcode ? { "itemcode" => itemcode } : {})
+  puts "Inventory (#{rows.length} rows)"
+  rows.first(25).each do |r|
+    puts format("  %-24s %-12s %-20s %8s pcs", r["itemcode"], r["internalstatus"], r["facility_name"], r["qty_pcs_total"] || 0)
+  end
+  puts "  ..." if rows.length > 25
+end
+
+# POST /v1/api/pub/mtask/query: warehouse task stops still open.
+def tasks(inspire)
+  rows = inspire.post("v1/api/pub/mtask/query",
+                      { "statuses" => %w[PENDING RELEASED_UNASSIGNED RELEASED_ASSIGNED WORKING], "limit" => 20 })
+  puts "Open warehouse tasks (#{rows.length})"
+  rows.each { |t| puts format("  %-14s %-12s %-20s %-12s %s", t["kind"], t["reference"], t["status"], t["location"], t["itemcode"]) }
+end
+
+# Warehouses, the newest shipping orders, then the first one in full.
+def tour(inspire)
+  puts "INSPIRE at #{inspire.api_base}\n\n"
+  warehouses(inspire)
+  puts
+  rows = orders(inspire, nil, 5)
+  return if rows.empty?
+
+  puts
+  order(inspire, rows.first["order_id"])
+end
+
+key = ENV.fetch("INSPIRE_API_KEY", "")
+if key.strip.empty?
+  warn "Set INSPIRE_API_KEY to your INSPIRE API key (Admin > Security > Users > a user > API keys)."
+  exit 2
+end
+inspire = InspireClient.from_api_key(key)
+command, arg = ARGV
+command ||= "tour"
+
+begin
+  case command
+  when "tour" then tour(inspire)
+  when "warehouses" then warehouses(inspire)
+  when "accounts" then accounts(inspire)
+  when "orders" then orders(inspire, arg)
+  when "order"
+    unless arg
+      warn "order needs an order_id (from the orders list)"
+      exit 2
+    end
+    order(inspire, arg)
+  when "inventory" then inventory(inspire, arg)
+  when "tasks" then tasks(inspire)
+  else
+    warn "Commands: tour, warehouses, accounts, orders [STATUS], order ORDER_ID, inventory [ITEMCODE], tasks"
+    exit 2
+  end
+  puts "\nCalls left this minute: #{inspire.rate_limit_remaining}"
+rescue InspireApiError => e
+  # every refusal says what to do: NoPermission names the permission to ask for, RateLimited when to try again
+  warn "INSPIRE refused the call: #{e.message}"
+  exit 1
+end
